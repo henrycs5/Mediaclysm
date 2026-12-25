@@ -12,6 +12,68 @@ from .ui_helpers import COLORS, make_label, make_button, make_panel
 
 
 # ============================================================
+# CONFIGURATION
+# ============================================================
+
+FFMPEG_LOCATION = r"C:\ffmpeg\bin"
+
+
+# ============================================================
+# FILE HELPERS
+# ============================================================
+
+def safe_filename(name):
+
+    name = re.sub(r'[<>:"/\\|?*]', "_", name)
+    name = name.strip(" .")
+
+    return name or "youtube_download"
+
+
+def unique_path(path: Path) -> Path:
+
+    if not path.exists():
+        return path
+
+    counter = 1
+
+    while True:
+
+        candidate = path.with_name(
+            f"{path.stem} ({counter}){path.suffix}"
+        )
+
+        if not candidate.exists():
+            return candidate
+
+        counter += 1
+
+
+def find_output_file(save_path: Path, file_type: str) -> Path:
+
+    expected_path = save_path.with_suffix(f".{file_type}")
+
+    if expected_path.exists():
+        return expected_path
+
+    if file_type == "webm":
+
+        alternatives = [
+            save_path.with_suffix(".m4a"),
+            save_path.with_suffix(".ogg"),
+        ]
+
+        for path in alternatives:
+            if path.exists():
+                return path
+
+    raise RuntimeError(
+        "Download finished, but the expected output file "
+        "was not found."
+    )
+
+
+# ============================================================
 # YOUTUBE BACKEND
 # ============================================================
 
@@ -31,15 +93,65 @@ def get_youtube_info(url):
         return ydl.extract_info(url, download=False)
 
 
-def safe_filename(name):
+def build_download_options(file_type, output_template, progress_hook=None):
 
-    name = re.sub(r'[<>:"/\\|?*]', "_", name)
-    name = name.strip(" .")
+    options = {
+        "outtmpl": output_template,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "ffmpeg_location": FFMPEG_LOCATION,
+        "js_runtimes": {
+            "node": {}
+        },
+        "overwrites": True,
+    }
 
-    return name or "youtube_download"
+    if progress_hook:
+        options["progress_hooks"] = [progress_hook]
+
+    if file_type == "mp4":
+
+        options.update({
+            "format": "bv*+ba/b",
+            "merge_output_format": "mp4",
+        })
+
+    elif file_type == "webm":
+
+        options.update({
+            "format": "ba[acodec=opus]/ba",
+        })
+
+    elif file_type == "mp3":
+
+        options.update({
+            "format": "ba/b",
+            "postprocessors": [{
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "0",
+            }],
+        })
+
+    else:
+        raise ValueError("Choose mp3, mp4, or webm.")
+
+    return options
 
 
-def select_save_path(file_type, title):
+def download_youtube_sync(url, file_type):
+
+    file_type = file_type.lower()
+
+    if file_type not in ("mp3", "mp4", "webm"):
+        raise ValueError("Choose mp3, mp4, or webm.")
+
+    info = get_youtube_info(url)
+    title = info.get("title", "youtube_download")
+
+    print(f"\nVideo: {title}")
+    print(f"Format: {file_type.upper()}")
 
     root = tk.Tk()
     root.withdraw()
@@ -57,64 +169,37 @@ def select_save_path(file_type, title):
 
     root.destroy()
 
-    return Path(save_path) if save_path else None
-
-
-def download_youtube_sync(url, file_type):
-
-    file_type = file_type.lower()
-
-    if file_type not in ("mp3", "mp4"):
-        raise ValueError("Choose mp3 or mp4.")
-
-    info = get_youtube_info(url)
-    title = info.get("title", "youtube_download")
-
-    print(f"\nVideo: {title}")
-    print(f"Format: {file_type.upper()}")
-
-    save_path = select_save_path(file_type, title)
-
     if not save_path:
         print("Download cancelled.")
         return None
 
-    options = {
-        "outtmpl": str(save_path.with_suffix("")) + ".%(ext)s",
-        "noplaylist": True,
-        "quiet": False,
-        "js_runtimes": {
-            "node": {}
-        },
-    }
+    save_path = Path(save_path)
 
-    if file_type == "mp4":
+    overwrite = input(
+        "Overwrite existing file? (y/n): "
+    ).strip().lower() == "y"
 
-        options.update({
-            "format": "bv*+ba/b",
-            "merge_output_format": "mp4",
-        })
+    if not overwrite:
+        save_path = unique_path(save_path)
 
-    else:
+    output_template = (
+        str(save_path.with_suffix(""))
+        + ".%(ext)s"
+    )
 
-        options.update({
-            "format": "ba/b",
-            "extract_audio": True,
-            "audio_format": "mp3",
-            "audio_quality": "0",
-        })
+    options = build_download_options(
+        file_type,
+        output_template
+    )
 
     with yt_dlp.YoutubeDL(options) as ydl:
         ydl.download([url])
 
-    expected_path = save_path.with_suffix(f".{file_type}")
+    expected_path = find_output_file(save_path, file_type)
 
-    if expected_path.exists():
-        print(f"\nDownload complete: {expected_path}")
-        return str(expected_path)
+    print(f"\nDownload complete: {expected_path}")
 
-    print("\nDownload finished, but the expected file wasn't found.")
-    return None
+    return str(expected_path)
 
 
 async def download_youtube(url, file_type):
@@ -147,6 +232,10 @@ class YouTubeDownloaderFrame(tk.Frame):
 
         self.build_ui()
         self.check_events()
+
+    # --------------------------------------------------------
+    # HEADER
+    # --------------------------------------------------------
 
     def build_header(self):
 
@@ -191,6 +280,10 @@ class YouTubeDownloaderFrame(tk.Frame):
             self.app.show_menu
         ).pack(anchor="e")
 
+    # --------------------------------------------------------
+    # UI
+    # --------------------------------------------------------
+
     def build_ui(self):
 
         self.build_header()
@@ -225,7 +318,7 @@ class YouTubeDownloaderFrame(tk.Frame):
 
         make_label(
             heading,
-            "YOUTUBE  →  MP3 / MP4",
+            "YOUTUBE  →  MP3 / MP4 / WEBM",
             10,
             COLORS["accent"],
             True
@@ -261,7 +354,7 @@ class YouTubeDownloaderFrame(tk.Frame):
             lambda event: self.start_download()
         )
 
-        # Format
+        # FORMAT
 
         make_label(
             main,
@@ -283,7 +376,7 @@ class YouTubeDownloaderFrame(tk.Frame):
 
         self.file_type = tk.StringVar(value="mp4")
 
-        for file_type in ("mp4", "mp3"):
+        for file_type in ("mp4", "mp3", "webm"):
 
             tk.Radiobutton(
                 format_frame,
@@ -298,7 +391,29 @@ class YouTubeDownloaderFrame(tk.Frame):
                 font=("Segoe UI", 10, "bold")
             ).pack(side="left", padx=(0, 20))
 
-        # Download button
+        # OVERWRITE OPTION
+
+        self.overwrite_var = tk.BooleanVar(value=False)
+
+        self.overwrite_checkbox = tk.Checkbutton(
+            main,
+            text="OVERWRITE EXISTING FILES",
+            variable=self.overwrite_var,
+            bg=COLORS["panel"],
+            fg=COLORS["text"],
+            selectcolor=COLORS["panel_light"],
+            activebackground=COLORS["panel"],
+            activeforeground=COLORS["accent"],
+            font=("Segoe UI", 9, "bold")
+        )
+
+        self.overwrite_checkbox.pack(
+            anchor="w",
+            padx=22,
+            pady=(18, 0)
+        )
+
+        # DOWNLOAD BUTTON
 
         self.download_button = make_button(
             main,
@@ -313,7 +428,7 @@ class YouTubeDownloaderFrame(tk.Frame):
             pady=(25, 15)
         )
 
-        # Information
+        # INFORMATION
 
         self.info_label = make_label(
             main,
@@ -328,7 +443,7 @@ class YouTubeDownloaderFrame(tk.Frame):
             pady=(5, 15)
         )
 
-        # Progress
+        # PROGRESS
 
         self.progress_label = make_label(
             main,
@@ -361,7 +476,7 @@ class YouTubeDownloaderFrame(tk.Frame):
             lambda event: self.update_progress_display()
         )
 
-        # Log
+        # LOG
 
         make_label(
             main,
@@ -492,95 +607,75 @@ class YouTubeDownloaderFrame(tk.Frame):
                 str(error)
             ))
 
+    # --------------------------------------------------------
+    # DOWNLOAD WORKER
+    # --------------------------------------------------------
+
     def download_worker(
         self,
         url,
         file_type,
-        save_path
+        save_path,
+        overwrite
     ):
 
-        output_template = (
-            str(save_path.with_suffix(""))
-            + ".%(ext)s"
-        )
-
-        def progress_hook(data):
-
-            if data.get("status") == "downloading":
-
-                downloaded = data.get(
-                    "downloaded_bytes",
-                    0
-                )
-
-                total = (
-                    data.get("total_bytes")
-                    or data.get("total_bytes_estimate")
-                )
-
-                percentage = (
-                    downloaded / total * 100
-                    if total else 0
-                )
-
-                self.events.put((
-                    "progress",
-                    percentage,
-                    "DOWNLOADING"
-                ))
-
-            elif data.get("status") == "finished":
-
-                self.events.put((
-                    "progress",
-                    100,
-                    "PROCESSING FILE..."
-                ))
-
-        options = {
-            "outtmpl": output_template,
-            "noplaylist": True,
-            "quiet": True,
-            "no_warnings": True,
-            "js_runtimes": {
-                "node": {}
-            },
-            "progress_hooks": [
-                progress_hook
-            ],
-        }
-
-        if file_type == "mp4":
-
-            options.update({
-                "format": "bv*+ba/b",
-                "merge_output_format": "mp4",
-            })
-
-        else:
-
-            options.update({
-                "format": "ba/b",
-                "extract_audio": True,
-                "audio_format": "mp3",
-                "audio_quality": "0",
-            })
-
         try:
+
+            # Resolve duplicate filenames immediately before download.
+            if not overwrite:
+                save_path = unique_path(save_path)
+
+            output_template = (
+                str(save_path.with_suffix(""))
+                + ".%(ext)s"
+            )
+
+            def progress_hook(data):
+
+                if data.get("status") == "downloading":
+
+                    downloaded = data.get(
+                        "downloaded_bytes",
+                        0
+                    )
+
+                    total = (
+                        data.get("total_bytes")
+                        or data.get("total_bytes_estimate")
+                    )
+
+                    percentage = (
+                        downloaded / total * 100
+                        if total else 0
+                    )
+
+                    self.events.put((
+                        "progress",
+                        percentage,
+                        "DOWNLOADING"
+                    ))
+
+                elif data.get("status") == "finished":
+
+                    self.events.put((
+                        "progress",
+                        100,
+                        "PROCESSING FILE..."
+                    ))
+
+            options = build_download_options(
+                file_type,
+                output_template,
+                progress_hook
+            )
 
             with yt_dlp.YoutubeDL(options) as ydl:
                 ydl.download([url])
 
-            expected_path = save_path.with_suffix(
-                f".{file_type}"
+            expected_path = find_output_file(
+                save_path,
+                file_type
             )
-
-            if not expected_path.exists():
-
-                raise RuntimeError(
-                    "Download finished, but the expected "
-                    "output file was not found."
-                )
 
             self.events.put((
                 "complete",
@@ -656,6 +751,12 @@ class YouTubeDownloaderFrame(tk.Frame):
 
                         continue
 
+                    save_path = Path(save_path)
+                    overwrite = self.overwrite_var.get()
+
+                    if not overwrite:
+                        save_path = unique_path(save_path)
+
                     self.progress_label.config(
                         text="STARTING DOWNLOAD..."
                     )
@@ -669,12 +770,27 @@ class YouTubeDownloaderFrame(tk.Frame):
                         "normal"
                     )
 
+                    if overwrite:
+
+                        self.log(
+                            "OVERWRITE MODE ENABLED.",
+                            "warning"
+                        )
+
+                    else:
+
+                        self.log(
+                            f"SAVE PATH // {save_path.name}",
+                            "normal"
+                        )
+
                     threading.Thread(
                         target=self.download_worker,
                         args=(
                             url,
                             file_type,
-                            Path(save_path)
+                            save_path,
+                            overwrite
                         ),
                         daemon=True
                     ).start()
